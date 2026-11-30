@@ -1101,9 +1101,13 @@ def _checkRow(discoveredDevice, components):
     fpgas = [_componentCell(byRole[role])
              for role in ("fpga_1", "fpga_2", "fpga_3", "fpga_4")
              if role in byRole]
+
+    description = str(getattr(discoveredDevice, "name", "") or "")
+    description = description if len(description) <= 50 else description[:47] + "..."
+
     retVal=[
         _deviceName(discoveredDevice),
-        str(getattr(discoveredDevice, "name", "") or "")[:28],
+        description,
         _componentCell(byRole["firmware"]) if "firmware" in byRole else "-",
         "; ".join(fpgas) if fpgas else "-",
         _fixtureName(discoveredDevice),

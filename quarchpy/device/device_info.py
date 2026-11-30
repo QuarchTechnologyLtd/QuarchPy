@@ -34,6 +34,7 @@ CODE_MAP = {
     0x88: 'enclosure_alias',
     0x89: 'product_string',
     0x8a: 'telnet_port',
+    0x8b: 'device_in_use',
     0x8c: 'fixture_name',
     0x8d: 'fixture_fpga',
     0x02: 'mac_address',
@@ -336,7 +337,7 @@ class DeviceInfo:
             self.device_info = device_info
         source = self.device_info or {}
 
-        self.name = source.get('legacy_name')
+        self.name = source.get('product_string') or source.get('legacy_name')
         self.firmware = source.get('firmware')
         self.fpga_1 = source.get('fpga')
         self.bootloader = source.get('bootloader')
@@ -344,6 +345,7 @@ class DeviceInfo:
         self.alias = source.get('enclosure_alias')
         self.enclosure_serial_number = source.get('enclosure_serial_number')
         self.enclosure_position = source.get('enclosure_position')
+        self.in_use = source.get('device_in_use')
 
         self.fixture_name = source.get('fixture_name')
         self.fixture_fpga = source.get('fixture_fpga')

@@ -14,6 +14,14 @@ Change Log
 ----------
 2.2.25
 ------
+- A module can now be sent a binary frame that survives the trip.
+  ``quarchDevice.send_binary(frame, expect_response=True)`` writes the bytes
+  it is given, padded to the endpoint's own packet size, and raises when the
+  transfer fails. ``send_binary_command()`` still works and is unchanged, but
+  it builds its padding as text and encodes the result as UTF-8, so any byte
+  of 0x80 or above arrives as two bytes; prefer ``send_binary()``.
+  ``expect_response=False`` skips the read for commands the module answers by
+  resetting, where waiting for a reply can only time out.
 - Scanning can now report what each module is, not just that it is there.
   ``scanDevicesWithDetails()`` returns a ``DeviceInfo`` per module carrying
   identity, firmware, FPGA and fixture details, along with the connection

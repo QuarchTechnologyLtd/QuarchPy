@@ -386,6 +386,56 @@ class TQuarchUSB_IF:
             logger.error(os.path.basename(__file__) + ".SendCommand: Exception during bulkWrite process")
             return -1
 
+    def send_raw_binary( self, data, expect_response = True ):
+        """Writes bytes to the command endpoint and reads the reply.
+
+        SendCommand() above is for text. It builds its padding as a str and
+        encodes the result as UTF-8, so any byte of 0x80 or above arrives as
+        the two bytes UTF-8 makes of it, and a bytes argument raises a
+        TypeError that its bare except turns into a -1 nobody checks. This
+        sends the bytes it is given, and raises when it cannot.
+
+        Args:
+            data (bytes): the frame to send.
+            expect_response (bool): False for commands the module answers by
+                resetting, where the read can only time out.
+
+        Returns:
+            bytes: the reply, or b"" when no response was expected.
+
+        Raises:
+            TypeError: data is not bytes.
+            ValueError: the frame is larger than one packet.
+            ConnectionError: the port is closed, or the transfer failed.
+        """
+        if not isinstance( data, ( bytes, bytearray ) ):
+            raise TypeError( "data must be bytes, not " + type( data ).__name__ )
+        if self.isOpen == 0:
+            raise ConnectionError( "send_raw_binary: Device Not Open" )
+        if len( data ) > self.QCmdEPSize:
+            raise ValueError( "Frame of " + str( len( data ) ) + " bytes does not fit the "
+                              + str( self.QCmdEPSize ) + " byte packet." )
+
+        # Padded to the endpoint's own packet size, which OpenPort reads from
+        # the descriptor. A hardcoded 64 is wrong for a PIC32, which runs at
+        # 512.
+        frame = bytes( data ) + bytes( self.QCmdEPSize - len( data ) )
+
+        try:
+            self.lastWriteByteCount = self.deviceHandle.bulkWrite(
+                endpoint = self.QCmdEP, data = frame, timeout = self.timeout )
+        except Exception as writeError:
+            raise ConnectionError( "send_raw_binary: write failed" ) from writeError
+
+        if not expect_response:
+            return b""
+
+        try:
+            return bytes( self.deviceHandle.bulkRead(
+                self.QCmdEP, self.QCmdEPSize, self.timeout ) )
+        except Exception as readError:
+            raise ConnectionError( "send_raw_binary: read failed" ) from readError
+
     def BulkReadEPTout( self, ep, n, timeOut ):
         try:
             return self.deviceHandle.bulkRead( ep, n, timeOut )
@@ -637,7 +687,15 @@ class USBConn:
     def close(self):
         self.Connection.ClosePort()
         return True
-    
+
+    def send_raw_binary(self, data, expect_response = True):
+        """Passes a binary frame through to the USB interface.
+
+        Here so that a caller reaches the interface through the connection it
+        already holds, rather than through connectionObj.connection.Connection.
+        """
+        return self.Connection.send_raw_binary(data, expect_response)
+
     def sendCommand(self, Command, expectedResponse = True):
         Result = self.Connection.RunCommand(Command, expectedResponse)
         if expectedResponse:

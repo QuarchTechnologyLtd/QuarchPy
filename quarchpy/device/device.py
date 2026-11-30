@@ -735,6 +735,45 @@ class quarchDevice:
         logger.debug("Received binary response.")
         return response if response is not None else b""  # Ensure bytes return
 
+    # --- send_binary ---
+    def send_binary(self, frame: bytes, expect_response: bool = True) -> bytes:
+        """
+        Sends one binary frame to the module and returns the reply.
+
+        Prefer this over send_binary_command(), which pads and encodes its
+        argument as text: a byte of 0x80 or above does not survive that, and
+        a failure there is swallowed rather than raised.
+
+        How the frame reaches the module is the connection's business. This
+        asks whether the connection carries binary frames and hands it over;
+        padding, framing and reading the reply belong to whichever connection
+        answers.
+
+        Args:
+            frame (bytes): the frame to send, without padding.
+            expect_response (bool): False for commands the module answers by
+                resetting, where waiting for the read costs a full timeout and
+                tells the caller nothing.
+
+        Returns:
+            bytes: the reply, or b"" when no response was expected.
+
+        Raises:
+            TypeError: this connection does not carry binary frames.
+            NotImplementedError: it is meant to and does not yet.
+            ValueError: the frame is too large for one transfer.
+            ConnectionError: the port is closed, or the transfer failed.
+        """
+        if self.ConType.upper() != "PY" or \
+                not hasattr(self.connectionObj, 'connection') or \
+                not hasattr(self.connectionObj.connection, 'send_raw_binary'):
+            raise TypeError(
+                "This connection does not carry binary frames.")
+
+        logger.debug("Sending binary frame of %d bytes...", len(frame))
+        return self.connectionObj.connection.send_raw_binary(frame,
+                                                             expect_response)
+
     def sendBinaryCommand(self, cmd: bytes) -> bytes:
         """
         DEPRECATED - Use send_binary_command instead.

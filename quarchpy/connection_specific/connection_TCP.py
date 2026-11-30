@@ -21,6 +21,28 @@ class TCPConn:
         self.Connection.close()
         return True
 
+    def send_raw_binary(self, data, expect_response=True):
+        """Sends one binary frame over the network. Not written yet.
+
+        Here so that a device can be asked whether its connection carries
+        binary frames without the question being "is this USB?". Milestone 11
+        fills it in; until then it says so plainly rather than letting a
+        caller find out from an AttributeError.
+
+        Three things make it more than the USB version with a socket swapped
+        in, and none of them can be settled without a networked module:
+
+        * TCP is a stream, so the reply is not delimited by the transfer the
+          way a USB bulk packet is, and the read has to be driven by a length;
+        * the frame size is a protocol constant here, not an endpoint
+          property -- the C# uses 504 over TCP where USB uses 512;
+        * text frames on this connection carry a two byte length prefix, and
+          whether binary ones do has not been checked.
+        """
+        raise NotImplementedError(
+            "Binary frames over TCP are not implemented yet. Connect to the "
+            "module over USB, or see milestone 11.")
+
     def sendCommand(self, Command, readUntilCursor=True, expectedResponse=True):
         time.sleep(0.015)
         # Prepares the message to be sent

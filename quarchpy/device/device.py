@@ -188,9 +188,6 @@ class quarchDevice:
             logger.error(f"Failed to create PYConnection for '{self.ConString}': {e_pyconn}", exc_info=True)
             raise ConnectionError(f"Failed to establish PY connection for '{self.ConString}'") from e_pyconn
 
-        # Verify communication with *tst?
-        self._test_py_connection()
-
     def _resolve_py_target(self):
         """
         Attempts to resolve ConString target if needed for PY connections.
@@ -229,11 +226,9 @@ class quarchDevice:
     def _test_py_connection(self):
         """
         Sends '*tst?' command to verify communication for PY connections.
-
         Checks if the response contains "OK" or "FAIL".
         Closes connection and raises ConnectionError
         if the test fails or times out.
-
         Raises:
             ConnectionError: If the command fails or the response is invalid.
         """

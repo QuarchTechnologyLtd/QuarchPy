@@ -174,6 +174,7 @@ class DeviceInfo:
         self.fpga_4: Optional[str] = None
         self.bootloader: Optional[str] = None
         self.bootloader_mode: Optional[bool] = None
+        self.usb_product_id: Optional[int] = None
 
         # Attached fixture, if there is one.
         self.fixture_name: Optional[str] = None

@@ -89,8 +89,10 @@ Scan for all Quarch devices available over USB
 
 
 def list_USB(debuPrint=False, discovered_devices: Optional[List[DeviceInfo]] = None):
+    from quarchpy.connection_specific.connection_USB import (
+        QUARCH_BOOTLOADER_PRODUCT_IDS, QUARCH_PRODUCT_IDS)
+
     QUARCH_VENDOR_ID = 0x16d0
-    QUARCH_PRODUCT_ID1 = 0x0449
 
     usb1 = importUSB()
 
@@ -102,13 +104,17 @@ def list_USB(debuPrint=False, discovered_devices: Optional[List[DeviceInfo]] = N
 
     usb_modules = dict()
     hdList = []
+    # Connection target -> the USB product ID it answered on. A module in its
+    # bootloader answers on a different one, which is both how it is
+    # recognised and the only clue to which bootloader is running.
+    usb_product_ids = dict()
 
     usb_permission_error = False
 
     for i in usb_list:
         i_handle = None
-        if hex(i.device_descriptor.idVendor) == hex(QUARCH_VENDOR_ID) and hex(i.device_descriptor.idProduct) == hex(
-                QUARCH_PRODUCT_ID1):
+        if (i.device_descriptor.idVendor == QUARCH_VENDOR_ID
+                and i.device_descriptor.idProduct in QUARCH_PRODUCT_IDS):
             try:
                 logger.debug("Opening USB handle to quarch module: " + str(i))
                 i_handle = i.open()
@@ -147,7 +153,12 @@ def list_USB(debuPrint=False, discovered_devices: Optional[List[DeviceInfo]] = N
                 printText(module_sn)
 
             usb_modules["USB:" + module_sn] = module_sn
-            logger.debug("Located USB module: " + module_sn)
+            usb_product_ids["USB:" + module_sn] = i.device_descriptor.idProduct
+            if i.device_descriptor.idProduct in QUARCH_BOOTLOADER_PRODUCT_IDS:
+                logger.debug("Located USB module in bootloader mode: "
+                             + module_sn)
+            else:
+                logger.debug("Located USB module: " + module_sn)
 
             try:
                 logger.debug("Closing USB handle to quarch module: " + str(i))
@@ -203,6 +214,21 @@ def list_USB(debuPrint=False, discovered_devices: Optional[List[DeviceInfo]] = N
             # types that need it. Keeping it means a caller never has to work
             # out which of the two serial numbers a customer would recognise.
             discovered_device.user_level_serial_number = userLevelSerial
+            discovered_device.usb_product_id = usb_product_ids.get(
+                connection_target)
+
+            # A module in its bootloader is reported rather than questioned.
+            # It answers no terminal command, so asking costs a timeout per
+            # module and returns nothing; and dropping it would hide the one
+            # module the user most needs to see, since it is the one that
+            # cannot be used until it is brought back out. It has no
+            # description of its own either, so it is given one.
+            if discovered_device.usb_product_id in QUARCH_BOOTLOADER_PRODUCT_IDS:
+                discovered_device.bootloader_mode = True
+                discovered_device.serial_number = userLevelSerial
+                discovered_device.name = "[BOOTLOAD]"
+                discovered_devices.append(discovered_device)
+                continue
 
             quarch_device = None
             parsed = False

@@ -12,6 +12,8 @@ from timeit import default_timer as timer
 
 QUARCH_VENDOR_ID = 0x16D0
 QUARCH_PRODUCT_ID1 = 0x0449         # This ID applies to MOST but not all Quarch products, add additional IDs as required
+QUARCH_BOOTLOADER_PRODUCT_IDS = (0x03F6, 0x0442)
+QUARCH_PRODUCT_IDS = (QUARCH_PRODUCT_ID1,) + QUARCH_BOOTLOADER_PRODUCT_IDS
 
 serialDict = {}
 
@@ -128,6 +130,7 @@ class TQuarchUSB_IF:
         self.isOpen = 0
         self.QCmdEP = 0
         self.QCmdEPSize = 64
+        self.in_bootloader_mode = False
 
         self.Manufacturer = ""
         self.Product = ""
@@ -235,7 +238,7 @@ class TQuarchUSB_IF:
         self.VenderId = self.connection.device_descriptor.idVendor
         self.ProductId = self.connection.device_descriptor.idProduct
 
-        if self.IsPortOpen():
+        if self.IsPortOpen() and not self.in_bootloader_mode:
             self.GetIdn()
 
     # opens a USB connection to the Quarch device and locks the device into USB mode
@@ -270,7 +273,11 @@ class TQuarchUSB_IF:
                 self.QCmdEP = quarchEP          # should be 2 for PPM, 1 for all others
 
             self.QCmdEPSize = self.connection.getMaxPacketSize(self.QCmdEP )
-            if self.QCmdEPSize > 64:
+            self.in_bootloader_mode = (
+                self.connection.device_descriptor.idProduct
+                in QUARCH_BOOTLOADER_PRODUCT_IDS)
+
+            if self.QCmdEPSize > 64 or self.in_bootloader_mode:
                 self.isOpen = 1
             else:
 
@@ -321,7 +328,8 @@ class TQuarchUSB_IF:
 
 
         if self.deviceHandle is not None:
-            if not self.QCmdEPSize > 64:  # If this is and Pic32
+            self.lastError = ''
+            if not self.QCmdEPSize > 64 and not self.in_bootloader_mode:  # If this is and Pic32
                 try:
                     if sys.version[0] == '3':
                         self.lastWriteByteCount = self.deviceHandle.bulkWrite(endpoint=self.QCmdEP,
@@ -332,21 +340,20 @@ class TQuarchUSB_IF:
                                                                               timeout=self.timeout)
                 except:
                     self.lastError = 'Close: Unlock Write Fail'
-                    return 0
 
-                try:
-                    retLineStr = self.deviceHandle.bulkRead(self.QCmdEP, self.QCmdEPSize, self.timeout)
+                if self.lastError == '':
+                    try:
+                        retLineStr = self.deviceHandle.bulkRead(self.QCmdEP, self.QCmdEPSize, self.timeout)
 
-                    if sys.version[0] == '2':
-                        if retLineStr[2] != '\x01':
-                            self.lastError = 'Close: Failed to Unlock Device'
-                    else:
-                        if format(retLineStr[2], '02x') != '01':
-                            self.lastError = 'Close: Failed to Unlock Device'
+                        if sys.version[0] == '2':
+                            if retLineStr[2] != '\x01':
+                                self.lastError = 'Close: Failed to Unlock Device'
+                        else:
+                            if format(retLineStr[2], '02x') != '01':
+                                self.lastError = 'Close: Failed to Unlock Device'
 
-                except:
-                    self.lastError = 'Close: Unlock Read Reply Fail'
-                    return 0
+                    except:
+                        self.lastError = 'Close: Unlock Read Reply Fail'
 
             try:
 
@@ -355,12 +362,10 @@ class TQuarchUSB_IF:
             except:
 
                 self.lastError = 'Close: Device Close Failed'
-                return 0
 
-            self.lastError = ''
             self.isOpen = 0
             self.deviceHandle = None
-            return 1
+            return 1 if self.lastError == '' else 0
 
 
         else:

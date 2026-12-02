@@ -42,7 +42,7 @@ def main():
                     myDevice = "shutdown"
                 elif "$close connection" == user_input.lower().strip():
                     myDevice.close_connection()
-                    myDevice = ""
+                    myDevice = None
                 elif "$rst module" == user_input.lower().strip():
                     printText("Reset successful :" + str(myDevice.reset_device()))
                 pass

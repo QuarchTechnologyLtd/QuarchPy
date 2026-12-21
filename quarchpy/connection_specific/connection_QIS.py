@@ -15,10 +15,20 @@ from quarchpy.user_interface import *
 
 # QisInterface provides a way of connecting to a Quarch backend running at the specified ip address and port, defaults to localhost and 9722
 class QisInterface:
+    # Response terminator sent by QIS / the module when a command response is complete
+    _TERMINATOR = b"\r\n>"
+    # A single error line from QIS that may arrive with no cursor after it,
+    # e.g. "Fail: command failed to send to USB device\r\n"
+    _ERROR_LINE = re.compile(rb'(?i)(fail:|connection timeout|create socket fail)[^\r\n]*\r?\n')
+
     def __init__(self, host='127.0.0.1', port=9722, connectionMessage=True):
         self.host = host
         self.port = port
         self.maxRxBytes = 4096
+        # Command response timing (seconds). See send_and_receive_text() for how each is used.
+        self.response_timeout = 20.0     # Send -> first byte of the response
+        self.idle_timeout = 5.0          # Longest allowed gap between chunks once a response has started
+        self.max_response_time = 300.0   # First byte -> end of response, overall limit
         self.sock = None
         self.StreamRunSentSemaphore = threading.Semaphore()
         self.sockSemaphore = threading.Semaphore()
@@ -1166,10 +1176,25 @@ class QisInterface:
                     res = res[:-2]  # remove last 2 chars - '\n>'
             return res
 
-    def send_and_receive_text(self, sock, send_text='$help', device='', read_until_cursor=True) -> str:
+    def send_and_receive_text(self, sock, send_text='$help', device='', read_until_cursor=True,
+                              response_timeout=None, idle_timeout=None, max_response_time=None) -> str:
         """
         Internal function for command handling.  This handles complex cases such as timeouts and XML
         response formatting, which conflicts with the default cursor
+
+        Reading happens in two phases, and this function owns all of the timing:
+
+        1. Wait up to ``response_timeout`` for the first byte of the response. The module may take a
+           while to start answering, so this is the long wait.
+        2. If ``read_until_cursor`` is set, keep reading until the ``\\r\\n>`` terminator arrives. Once a
+           response has started, data should keep flowing, so each gap between chunks may be at most
+           ``idle_timeout``. ``max_response_time`` caps the whole of phase 2, so a response that keeps
+           trickling in can't hold the socket forever. Long XML responses only send the cursor at the
+           very end; they are fine as long as data keeps arriving.
+
+        If the response goes quiet without a terminator, a single ``Fail:`` line is returned as text
+        (QIS can send one with no cursor). ``Connection Timeout`` / ``Create Socket Fail`` lines raise.
+        Anything else, including truncated XML, raises.
 
         Args:
             sock:
@@ -1180,68 +1205,75 @@ class QisInterface:
                 Optional device ID to send the command to
             read_until_cursor:
                 Flag to indicate if we should read until the cursor is returned
+            response_timeout:
+                Optional seconds to wait for the first byte. Defaults to ``self.response_timeout``
+            idle_timeout:
+                Optional longest gap in seconds between chunks once a response has started.
+                Defaults to ``self.idle_timeout``
+            max_response_time:
+                Optional overall limit in seconds from the first byte to the end of the response.
+                Defaults to ``self.max_response_time``
 
         Returns:
             Response string from the module
+
+        Raises:
+            TimeoutError: no response, or the response did not complete in time
+            ConnectionError: QIS closed the socket
+            Exception: QIS reported an error, or the response was incomplete or malformed
         """
+        if response_timeout is None:
+            response_timeout = self.response_timeout
+        if idle_timeout is None:
+            idle_timeout = self.idle_timeout
+        if max_response_time is None:
+            max_response_time = self.max_response_time
 
         # Avoid multiple threads trying to send at once. QIS only has a single socket for all devices
         self.sockSemaphore.acquire()
         try:
+            # Throw away anything left over from an earlier command that failed or timed out,
+            # so it isn't read as the start of this response
+            self._drain_stale(sock)
+
             # Send the command
             self.send_text(sock, send_text, device)
-            # Receive Response
-            res = self.receive_text(sock)
-            # If we get no response, log an error and try to flush using a simple stream query command
-            # If that works, we retry our command.  In fail cases we raise an exception and abort as
-            # the connection is bad
-            if len(res) == 0:
-                logger.error("Empty response from QIS for cmd: " + send_text + ". To device: " + device)
-                self.send_text(sock, "stream?", device)
-                res = self.receive_text(sock)
-                if len(res) != 0:
-                    self.send_text(sock, send_text, device)
-                    res = self.receive_text(sock)
-                    if len(res) == 0:
-                        raise (Exception("Empty response from QIS. Sent: " + send_text))
-                else:
-                    raise (Exception("Empty response from QIS. Sent: " + send_text))
 
-            if res[0] == self.cursor:
-                logger.error('Only returned a cursor from QIS. Sent: ' + send_text)
-                raise (Exception("Only returned a cursor from QIS. Sent: " + send_text))
-            if 'Create Socket Fail' == res[0]: # If create socked fail (between QIS and tcp/ip module)
-                logger.error(res[0])
-                raise (Exception("Failed to open QIS to module socked. Sent: " + send_text))
-            if 'Connection Timeout' == res[0]:
-                logger.error(res[0])
-                raise (Exception("Connection timeout from QIS. Sent: " + send_text))
+            # PHASE 1: wait for the first byte of the response
+            chunk = self._recv_chunk(sock, response_timeout)
+            if chunk is None:
+                raise TimeoutError(f"No response from QIS within {response_timeout}s. "
+                                   f"Device: {device}. Sent: {send_text}")
+            buf = bytearray(chunk)
 
-            # If reading until a cursor comes back, then keep reading until a cursor appears or max tries exceeded
-            # Because large XML responses are possible, we need to validate them as complete before looking
-            # for the terminator
+            if buf[:1] == self.cursor.encode():
+                raise Exception("Only returned a cursor from QIS. Sent: " + send_text)
+            self._raise_if_qis_error(buf, send_text, device)
+
             if read_until_cursor:
-                max_reads = 1000
-                count = 1
+                # PHASE 2: keep reading until the terminator, a quiet gap, or the overall limit
+                start = time.monotonic()
+                while not buf.endswith(self._TERMINATOR):
+                    # Fast path: a single error line with no cursor. Don't wait out idle_timeout.
+                    if self._ERROR_LINE.fullmatch(buf):
+                        return self._handle_incomplete(buf, send_text, device)
 
-                # Define the expected terminators
-                terminator = "\r\n>"
+                    remaining = max_response_time - (time.monotonic() - start)
+                    if remaining <= 0:
+                        raise TimeoutError(f"Response from QIS not complete within {max_response_time}s "
+                                           f"({len(buf)} bytes received). Device: {device}. Sent: {send_text}")
 
-                # 1. READ PHASE: Keep reading until QIS signals it is done
-                while True:
-                    # Check if the response ends with our known terminator
-                    if res.endswith(terminator):
-                        break
+                    chunk = self._recv_chunk(sock, min(idle_timeout, remaining))
+                    if chunk is None:
+                        # Data stopped arriving before the terminator
+                        return self._handle_incomplete(buf, send_text, device)
+                    buf += chunk
 
-                    # Receive more data
-                    res += self.receive_text(sock)
+            # Decode once, at the end, so a multi-byte character split across chunks is not broken
+            res = buf.decode()
 
-                    # Increment count and check for max reads
-                    count += 1
-                    if count >= max_reads:
-                        raise Exception('Count = Error: max reads exceeded before response was complete')
-
-                # 2. VALIDATION PHASE: Data is complete, determine how to process it
+            if read_until_cursor:
+                # VALIDATION PHASE: Data is complete, determine how to process it
                 is_xml = res.startswith("<?xml") or res.startswith("<XmlResponse")
 
                 if is_xml:
@@ -1309,37 +1341,108 @@ class QisInterface:
         """
         Reads an array of bytes from the socket as part of handling a command response
 
+        Kept for backwards compatibility. Command handling now uses _recv_chunk(), with the timing
+        owned by send_and_receive_text().
+
         Args:
             sock:
                 Socket to communicate over
         Returns:
-            Bytes read
+            Bytes read, or b'' if nothing arrived within ``self.response_timeout``
 
         """
-        max_read_repeats=6
-        read_repeats=0
-        timeout_in_seconds = 10
-        #Keep trying to read bytes until we get some, unless the number of read repeats or exceptions is exceeded
+        try:
+            chunk = self._recv_chunk(sock, self.response_timeout)
+        except ConnectionError:
+            logger.error('QIS closed the socket')
+            return b''
+        if chunk is None:
+            logger.error('No data from QIS within ' + str(self.response_timeout) + 's')
+            return b''
+        return chunk
+
+    def _recv_chunk(self, sock, timeout_s):
+        """
+        Waits once for data on the socket. Has no retry loop of its own: the caller owns the timing.
+
+        Args:
+            sock:
+                Socket to communicate over
+            timeout_s:
+                Seconds to wait for data
+
+        Returns:
+            The bytes received, or None if nothing arrived within timeout_s
+
+        Raises:
+            ConnectionError: QIS closed the socket (recv returned no bytes although select said it was readable)
+        """
+        ready, _, _ = select.select([sock], [], [], max(0.0, timeout_s))
+        if not ready:
+            return None
+        data = sock.recv(self.maxRxBytes)
+        if data == b'':
+            raise ConnectionError('QIS closed the socket')
+        return data
+
+    def _drain_stale(self, sock):
+        """
+        Discards any bytes already waiting on the socket before a new command is sent, such as a late
+        cursor or the end of a response from an earlier command that timed out. Does not wait.
+
+        Args:
+            sock:
+                Socket to communicate over
+        """
+        stale = bytearray()
         while True:
-            try:
-                # Select.select returns a list of waitable objects which are ready. On Windows, it has to be sockets.
-                # The first argument is a list of objects to wait for reading, second writing, third 'exceptional condition'
-                # We only use the read list and our socket to check if it is readable. if no timeout is specified,
-                # then it blocks until it becomes readable.
-                ready = select.select([sock], [], [], timeout_in_seconds)
-                if ready[0]:
-                    ret = sock.recv(self.maxRxBytes)
-                    return ret #TODO is ret str or byte?
-                read_repeats=read_repeats+1
-                time.sleep(0.5)
+            chunk = self._recv_chunk(sock, 0)
+            if chunk is None:
+                break
+            stale += chunk
+        if stale:
+            logger.warning('Discarded ' + str(len(stale)) + ' stale bytes from QIS: ' + repr(bytes(stale[:200])))
 
-            except Exception as e:
-                raise e
+    def _raise_if_qis_error(self, buf, send_text, device):
+        """
+        Raises if the response starts with a QIS error that means the command could not reach the module.
 
-            # If we read no data, its probably an error, but there may be cases where an empty response is valid
-            if read_repeats >= max_read_repeats:
-                logger.error('Max read repeats exceeded')
-                return b''
+        Args:
+            buf:
+                Response bytes received so far
+            send_text:
+                The command that was sent, for the error message
+            device:
+                The device the command was sent to, for the error message
+        """
+        if buf.startswith(b'Create Socket Fail'):  # Socket between QIS and the TCP/IP module could not be opened
+            raise Exception('Failed to open QIS to module socket. Device: ' + device + '. Sent: ' + send_text)
+        if buf.startswith(b'Connection Timeout'):
+            raise Exception('Connection timeout from QIS. Device: ' + device + '. Sent: ' + send_text)
+
+    def _handle_incomplete(self, buf, send_text, device) -> str:
+        """
+        Decides what to do with a response that stopped without a terminator.
+
+        A single ``Fail:`` line is returned as text, as device errors are. Any other single error line
+        raises. Anything else (including truncated XML) raises, because it is not a complete response.
+
+        Args:
+            buf:
+                Response bytes received
+            send_text:
+                The command that was sent, for the error message
+            device:
+                The device the command was sent to, for the error message
+
+        Returns:
+            The error line as text, with its line ending removed
+        """
+        if self._ERROR_LINE.fullmatch(buf):
+            self._raise_if_qis_error(buf, send_text, device)
+            return buf.decode().rstrip('\r\n')
+        raise Exception('Incomplete response from QIS: no cursor after ' + str(len(buf)) + ' bytes. Device: '
+                        + device + '. Sent: ' + send_text)
 
     def closeConnection(self, sock=None, conString: str=None) -> str:
         """

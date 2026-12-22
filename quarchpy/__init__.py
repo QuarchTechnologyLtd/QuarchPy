@@ -106,6 +106,7 @@ for folder in folders:
 
 # --- Public API Imports ---
 from debug.versionCompare import requiredQuarchpyVersion
+from quarchpy.exceptions import StreamError
 from device import quarchDevice, getQuarchDevice, get_quarch_device
 from connection_specific.connection_QIS import QisInterface, QisInterface as qisInterface
 from connection_specific.connection_QPS import QpsInterface, QpsInterface as qpsInterface

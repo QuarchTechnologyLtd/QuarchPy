@@ -10,6 +10,7 @@ import select
 #from .connection_specific.StreamChannels import StreamGroups
 from .StreamChannels import StreamGroups
 
+from quarchpy.exceptions import MainThreadRaiser, StreamError
 from quarchpy.user_interface import *
 
 
@@ -36,6 +37,7 @@ class QisInterface:
         self.listSemaphore = threading.Semaphore()
         self.deviceList = []
         self.deviceDict = {}
+        self.failed_streams = set()      # Device IDs where the last stream failed
         self.dictSemaphore = threading.Semaphore()
         self.connect(connection_message = connectionMessage)
         self.stripesEvent = threading.Event()
@@ -198,16 +200,21 @@ class QisInterface:
 
         Returns:
             None
+
+        Raises:
+            StreamError: Raised in the main thread as soon as the stream fails, whatever the script is doing.
         """
+        MainThreadRaiser.arm()
         self.StreamRunSentSemaphore.acquire()
         self.device_dict_setup('QIS')
         i = self.device_control_index(module)
         self.stopFlagList[i] = True
         self.stripesEvent.set()
         self.module_xml_header = None
+        self.failed_streams.discard(module)
 
         # Create the worker thread to handle stream processing
-        t1 = threading.Thread(target=self.start_stream_thread, name=module,
+        t1 = threading.Thread(target=self._run_stream_thread, name=module,
                               args=(module, file_name, max_file_size, release_on_data, separator, stream_duration,
                                     in_memory_data, output_file_handle, use_gzip, gzip_compress_level))
         # Start the thread
@@ -218,6 +225,27 @@ class QisInterface:
             while self.stripesEvent.is_set():
                 # Added a tiny sleep to prevent pure busy-waiting and high CPU load
                 time.sleep(0.01)
+
+    def _stop_and_wait(self, module):
+        """
+        Stops the module, and waits for QIS to have received the last of its data
+        """
+        self.send_command('rec stop', device=module, qis_socket=self.streamSock)
+        while "stopped" not in self.send_command('stream?', device=module, qis_socket=self.streamSock).lower():
+            logger.debug("waiting for stream? to return stopped")
+            time.sleep(0.1)
+
+    def _run_stream_thread(self, module, *args):
+        """
+        Runs the stream, and raises any failure in the main thread so that it stops the user's script
+        """
+        try:
+            self.start_stream_thread(module, *args)
+        except Exception as err:
+            error = err if isinstance(err, StreamError) else StreamError(module, str(err))
+            logger.critical(f"{error}. THE RECORDED DATA IS CORRUPT OR INCOMPLETE, DO NOT USE IT", exc_info=error is not err)
+            self.failed_streams.add(module)
+            MainThreadRaiser.throw(error)
 
     def stop_stream(self, module, blocking:bool = True):
         """
@@ -244,7 +272,8 @@ class QisInterface:
         # but should guarantee the data won't be lost and QIS buffer is emptied.
         if blocking:
             running = True
-            while running:
+            # A failed stream has already been stopped, and its module may never respond
+            while running and module_name not in self.failed_streams:
                 thread_name_list = []
                 for t1 in threading.enumerate():
                     thread_name_list.append(t1.name)
@@ -352,7 +381,7 @@ class QisInterface:
                     f.close()
                 except Exception as e_close:
                     logger.error(f"Error closing file {file_name} on stream start failure: {e_close}")
-            return
+            raise StreamError(module, "Could not start", stream_res)
 
         # Poll for the stream header to become available. This is needed to configure the output file
         base_sample_period = self.stream_header_average(device=module, sock=self.streamSock)
@@ -369,7 +398,7 @@ class QisInterface:
                         f.close()
                     except Exception as e_close:
                         logger.error(f"Error closing file {file_name} on header failure: {e_close}")
-                return  # Changed from exit() for cleaner thread termination
+                raise StreamError(module, "Header not available")
 
         # Format the header and write it to the output file
         format_header = self.stream_header_format(device=module, sock=self.streamSock)
@@ -412,7 +441,13 @@ class QisInterface:
                 # Check for exit flags.  These can be from user request (stopFlagList) or from the stream
                 # process ending
                 i = self.device_control_index(module)
-                while self.stopFlagList[i] and (not stream_overrun) and (not stream_complete):
+                stop_sent = False
+                while (not stream_overrun) and (not stream_complete):
+
+                    # When the user stops the stream, stop the module but keep reading until QIS has no data left
+                    if not self.stopFlagList[i] and not stop_sent:
+                        self._stop_and_wait(module)
+                        stop_sent = True
 
                     # Read a block of stripes from QIS
                     stream_status_str, new_stripes = self.stream_get_stripes_text(self.streamSock, module)
@@ -496,18 +531,19 @@ class QisInterface:
                             break  # Exit stream processing loop
                 # End of stream data processing loop
 
+                # Get the reason for the stop before sending any more commands. This is None for a normal stop
+                error = StreamError.from_status(module, self.send_command('stream?', device=module, qis_socket=self.streamSock))
+
                 # Ensure the stream is fully stopped, though standard exit cases should have ended it already
-                self.send_command('rec stop', device=module, qis_socket=self.streamSock)
-                stream_state = self.send_command('stream?', device=module, qis_socket=self.streamSock)
-                while "stopped" not in stream_state.lower():
-                    logger.debug("waiting for stream? to return stopped")
-                    time.sleep(0.1)
-                    stream_state = self.send_command('stream?', device=module, qis_socket=self.streamSock)
+                self._stop_and_wait(module)
 
                 if stream_overrun:
                     self.deviceDict[module][0:3] = [True, 'Stopped', 'Device buffer overrun - QIS buffer empty']
                 elif not max_file_exceeded:
                     self.deviceDict[module][0:3] = [False, 'Stopped', 'Stream stopped']
+
+                if error:
+                    raise error
 
                 is_run = False  # Exit main while loop
             except IOError as err:

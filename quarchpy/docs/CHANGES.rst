@@ -20,6 +20,9 @@ Change Log
 - Removed IDNInfo, FixtureIDNInfo and DiscoveredDevice, use DeviceInfo instead
 - Fixed QIS commands hanging or returning incomplete responses
 - Fixed LAN scans reporting no firmware or FPGA version
+- A stream failure now raises StreamError in the main thread as soon as it happens
+- Fixed stop_stream() waiting forever after a comms failure
+- Fixed the last samples of a QIS stream being lost when it was stopped by the user
 
 2.2.24
 ------

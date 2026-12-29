@@ -426,9 +426,9 @@ class quarchStream:
         if marker_type:
             cmd += f' type="{marker_type}"'
         if annotation_color:
-            cmd += f' colour={annotation_color}'
+            cmd += f' color={annotation_color}'
         if title_color:
-            cmd += f' textColour={title_color}'
+            cmd += f' textColor={title_color}'
         if time_format:
             cmd += f' timeFormat={time_format}'
 
